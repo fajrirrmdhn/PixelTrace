@@ -129,6 +129,3 @@ Hasil deteksi pada PixelTrace merupakan **indikasi potensi tempelan atau inkonsi
 
 - Kelompok 6
 
-## Lisensi
-
-Lisensi belum ditentukan. Tambahkan file lisensi jika proyek ingin digunakan atau didistribusikan secara terbuka.

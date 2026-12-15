@@ -1,10 +1,11 @@
 (() => {
   "use strict";
 
-  const MAX_DIMENSION = 960;
+  const MAX_PROCESS_DIMENSION = 960;
 
   const SENSITIVITY_CONFIG = {
     low: {
+      label: "Rendah",
       docScoreThreshold: 3.1,
       docMinDeltaE: 11.5,
       docMinBorderStep: 7.5,
@@ -14,6 +15,7 @@
       docMinSolidity: 0.36
     },
     medium: {
+      label: "Sedang",
       docScoreThreshold: 2.35,
       docMinDeltaE: 8.5,
       docMinBorderStep: 5.5,
@@ -23,6 +25,7 @@
       docMinSolidity: 0.32
     },
     high: {
+      label: "Tinggi",
       docScoreThreshold: 1.8,
       docMinDeltaE: 6.2,
       docMinBorderStep: 4.0,
@@ -73,6 +76,7 @@
     return { median, sigma };
   }
 
+  // Eliminasi Gauss 6x6 untuk Fitting Permukaan Kertas 2D (Fitur Berkas)
   function solveLinearSystem(A, b) {
     const n = b.length;
     const M = A.map((row, i) => [...row, b[i]]);
@@ -187,6 +191,153 @@
     return { coefR, coefG, coefB };
   }
 
+  function recompressToImageData(sourceCanvas, quality) {
+    return new Promise((resolve, reject) => {
+      const width = sourceCanvas.width;
+      const height = sourceCanvas.height;
+      const url = sourceCanvas.toDataURL("image/jpeg", quality);
+      const img = new Image();
+      img.onload = () => {
+        const c = document.createElement("canvas");
+        c.width = width;
+        c.height = height;
+        const ctx = c.getContext("2d");
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(ctx.getImageData(0, 0, width, height).data);
+      };
+      img.onerror = () => reject(new Error("Gagal melakukan kompresi ulang ELA"));
+      img.src = url;
+    });
+  }
+
+  // Tahap 1: Multi-Quality Luminance ELA (Q90 & Q75)
+  async function computeMultiELA(sourceCanvas) {
+    const width = sourceCanvas.width;
+    const height = sourceCanvas.height;
+    const srcCtx = sourceCanvas.getContext("2d");
+    const origData = srcCtx.getImageData(0, 0, width, height).data;
+
+    const [comp90, comp75] = await Promise.all([
+      recompressToImageData(sourceCanvas, 0.9),
+      recompressToImageData(sourceCanvas, 0.75)
+    ]);
+
+    const totalPixels = width * height;
+    const gray = new Float32Array(totalPixels);
+    const sat = new Float32Array(totalPixels);
+    const yEla90 = new Float32Array(totalPixels);
+    const yEla75 = new Float32Array(totalPixels);
+    const visEla = new Float32Array(totalPixels);
+
+    for (let i = 0, p = 0; i < origData.length; i += 4, p++) {
+      const r1 = origData[i];
+      const g1 = origData[i + 1];
+      const b1 = origData[i + 2];
+      const y1 = 0.299 * r1 + 0.587 * g1 + 0.114 * b1;
+
+      const y90 = 0.299 * comp90[i] + 0.587 * comp90[i + 1] + 0.114 * comp90[i + 2];
+      const y75 = 0.299 * comp75[i] + 0.587 * comp75[i + 1] + 0.114 * comp75[i + 2];
+
+      gray[p] = y1;
+      sat[p] = Math.max(r1, g1, b1) - Math.min(r1, g1, b1);
+
+      const d90 = Math.abs(y1 - y90);
+      const d75 = Math.abs(y1 - y75);
+      yEla90[p] = d90;
+      yEla75[p] = d75;
+      visEla[p] = 0.65 * d90 + 0.35 * d75;
+    }
+
+    const sortedVis = Float32Array.from(visEla).sort();
+    const p98 = Math.max(1.8, sortedVis[Math.floor(totalPixels * 0.985)]);
+    const autoGain = Math.min(58, 235 / p98);
+
+    const diffImageData = new ImageData(width, height);
+    const out = diffImageData.data;
+
+    for (let p = 0; p < totalPixels; p++) {
+      const idx = p * 4;
+      const v = clampByte(visEla[p] * autoGain);
+      out[idx] = clampByte(v * 1.2);
+      out[idx + 1] = clampByte(v > 80 ? (v - 60) * 1.1 : v * 0.35);
+      out[idx + 2] = clampByte(v < 110 ? 25 + v * 0.7 : Math.max(0, 220 - v));
+      out[idx + 3] = 255;
+    }
+
+    return {
+      imageData: diffImageData,
+      origData,
+      gray,
+      sat,
+      yEla90,
+      yEla75
+    };
+  }
+
+  // Tahap 2: Deteksi Tepi Sobel + Derau Immerkaer Luminansi
+  function computeSobelAndNoise(width, height, gray) {
+    const totalPixels = width * height;
+    const edgeMag = new Float32Array(totalPixels);
+    const noiseMap = new Float32Array(totalPixels);
+    const edgeImageData = new ImageData(width, height);
+    const out = edgeImageData.data;
+
+    for (let y = 1; y < height - 1; y++) {
+      const rowPrev = (y - 1) * width;
+      const rowCur = y * width;
+      const rowNext = (y + 1) * width;
+
+      for (let x = 1; x < width - 1; x++) {
+        const idx = rowCur + x;
+
+        const tl = gray[rowPrev + x - 1];
+        const tc = gray[rowPrev + x];
+        const tr = gray[rowPrev + x + 1];
+        const ml = gray[rowCur + x - 1];
+        const mc = gray[idx];
+        const mr = gray[rowCur + x + 1];
+        const bl = gray[rowNext + x - 1];
+        const bc = gray[rowNext + x];
+        const br = gray[rowNext + x + 1];
+
+        const gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
+        const gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
+        const mag = Math.min(255, Math.sqrt(gx * gx + gy * gy) * 0.45);
+        edgeMag[idx] = mag;
+
+        noiseMap[idx] =
+          Math.abs(tl - 2 * tc + tr - 2 * ml + 4 * mc - 2 * mr + bl - 2 * bc + br) / 6;
+
+        const p4 = idx * 4;
+        out[p4] = clampByte(mag * 0.25);
+        out[p4 + 1] = clampByte(mag * 0.88);
+        out[p4 + 2] = clampByte(mag);
+        out[p4 + 3] = 255;
+      }
+    }
+
+    const isEdgeMask = new Uint8Array(totalPixels);
+    for (let y = 2; y < height - 2; y++) {
+      for (let x = 2; x < width - 2; x++) {
+        if (edgeMag[y * width + x] > 18) {
+          for (let dy = -2; dy <= 2; dy++) {
+            for (let dx = -2; dx <= 2; dx++) {
+              isEdgeMask[(y + dy) * width + (x + dx)] = 1;
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      imageData: edgeImageData,
+      edgeMag,
+      noiseMap,
+      isEdgeMask
+    };
+  }
+
+  // Masker Lembar Dokumen (Mengabaikan Meja / Bingkai Luar Kertas)
   function buildDocumentSheetMask(gridW, gridH, cellPaperRatio) {
     const numCells = gridW * gridH;
     const rawMask = new Uint8Array(numCells);
@@ -300,151 +451,7 @@
     return eroded;
   }
 
-  function recompressToImageData(sourceCanvas, quality) {
-    return new Promise((resolve, reject) => {
-      const width = sourceCanvas.width;
-      const height = sourceCanvas.height;
-      const url = sourceCanvas.toDataURL("image/jpeg", quality);
-      const img = new Image();
-      img.onload = () => {
-        const c = document.createElement("canvas");
-        c.width = width;
-        c.height = height;
-        const ctx = c.getContext("2d");
-        ctx.drawImage(img, 0, 0, width, height);
-        resolve(ctx.getImageData(0, 0, width, height).data);
-      };
-      img.onerror = () => reject(new Error("Gagal melakukan kompresi ulang ELA dokumen"));
-      img.src = url;
-    });
-  }
-
-  async function computeELA(sourceCanvas) {
-    const width = sourceCanvas.width;
-    const height = sourceCanvas.height;
-    const srcCtx = sourceCanvas.getContext("2d");
-    const origData = srcCtx.getImageData(0, 0, width, height).data;
-
-    const [comp90, comp75] = await Promise.all([
-      recompressToImageData(sourceCanvas, 0.9),
-      recompressToImageData(sourceCanvas, 0.75)
-    ]);
-
-    const totalPixels = width * height;
-    const gray = new Float32Array(totalPixels);
-    const sat = new Float32Array(totalPixels);
-    const yEla90 = new Float32Array(totalPixels);
-    const yEla75 = new Float32Array(totalPixels);
-    const visEla = new Float32Array(totalPixels);
-
-    for (let i = 0, p = 0; i < origData.length; i += 4, p++) {
-      const r1 = origData[i];
-      const g1 = origData[i + 1];
-      const b1 = origData[i + 2];
-      const y1 = 0.299 * r1 + 0.587 * g1 + 0.114 * b1;
-
-      const y90 = 0.299 * comp90[i] + 0.587 * comp90[i + 1] + 0.114 * comp90[i + 2];
-      const y75 = 0.299 * comp75[i] + 0.587 * comp75[i + 1] + 0.114 * comp75[i + 2];
-
-      gray[p] = y1;
-      sat[p] = Math.max(r1, g1, b1) - Math.min(r1, g1, b1);
-
-      const d90 = Math.abs(y1 - y90);
-      const d75 = Math.abs(y1 - y75);
-      yEla90[p] = d90;
-      yEla75[p] = d75;
-      visEla[p] = 0.65 * d90 + 0.35 * d75;
-    }
-
-    const sortedVis = Float32Array.from(visEla).sort();
-    const p98 = Math.max(1.8, sortedVis[Math.floor(totalPixels * 0.985)]);
-    const autoGain = Math.min(58, 235 / p98);
-
-    const diffImageData = new ImageData(width, height);
-    const out = diffImageData.data;
-
-    for (let p = 0; p < totalPixels; p++) {
-      const idx = p * 4;
-      const v = clampByte(visEla[p] * autoGain);
-      out[idx] = clampByte(v * 1.2);
-      out[idx + 1] = clampByte(v > 80 ? (v - 60) * 1.1 : v * 0.35);
-      out[idx + 2] = clampByte(v < 110 ? 25 + v * 0.7 : Math.max(0, 220 - v));
-      out[idx + 3] = 255;
-    }
-
-    return {
-      imageData: diffImageData,
-      origData,
-      gray,
-      sat,
-      yEla90,
-      yEla75
-    };
-  }
-
-  function computeSobelAndNoise(width, height, gray) {
-    const totalPixels = width * height;
-    const edgeMag = new Float32Array(totalPixels);
-    const noiseMap = new Float32Array(totalPixels);
-    const edgeImageData = new ImageData(width, height);
-    const out = edgeImageData.data;
-
-    for (let y = 1; y < height - 1; y++) {
-      const rowPrev = (y - 1) * width;
-      const rowCur = y * width;
-      const rowNext = (y + 1) * width;
-
-      for (let x = 1; x < width - 1; x++) {
-        const idx = rowCur + x;
-
-        const tl = gray[rowPrev + x - 1];
-        const tc = gray[rowPrev + x];
-        const tr = gray[rowPrev + x + 1];
-        const ml = gray[rowCur + x - 1];
-        const mc = gray[idx];
-        const mr = gray[rowCur + x + 1];
-        const bl = gray[rowNext + x - 1];
-        const bc = gray[rowNext + x];
-        const br = gray[rowNext + x + 1];
-
-        const gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
-        const gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
-        const mag = Math.min(255, Math.sqrt(gx * gx + gy * gy) * 0.45);
-        edgeMag[idx] = mag;
-
-        noiseMap[idx] =
-          Math.abs(tl - 2 * tc + tr - 2 * ml + 4 * mc - 2 * mr + bl - 2 * bc + br) / 6;
-
-        const p4 = idx * 4;
-        out[p4] = clampByte(mag * 0.25);
-        out[p4 + 1] = clampByte(mag * 0.88);
-        out[p4 + 2] = clampByte(mag);
-        out[p4 + 3] = 255;
-      }
-    }
-
-    const isEdgeMask = new Uint8Array(totalPixels);
-    for (let y = 2; y < height - 2; y++) {
-      for (let x = 2; x < width - 2; x++) {
-        if (edgeMag[y * width + x] > 18) {
-          for (let dy = -2; dy <= 2; dy++) {
-            for (let dx = -2; dx <= 2; dx++) {
-              isEdgeMask[(y + dy) * width + (x + dx)] = 1;
-            }
-          }
-        }
-      }
-    }
-
-    return {
-      imageData: edgeImageData,
-      edgeMag,
-      noiseMap,
-      isEdgeMask
-    };
-  }
-
-  function detectRegions(width, height, elaRes, sobelRes, config) {
+  function analyzeDocument(width, height, elaRes, sobelRes, config) {
     const { origData, gray, sat, yEla90 } = elaRes;
     const { edgeMag, noiseMap, isEdgeMask } = sobelRes;
     const totalPixels = width * height;
@@ -923,9 +930,9 @@
     const width = sourceCanvas.width;
     const height = sourceCanvas.height;
 
-    const elaRes = await computeELA(sourceCanvas);
+    const elaRes = await computeMultiELA(sourceCanvas);
     const sobelRes = computeSobelAndNoise(width, height, elaRes.gray);
-    const thresholdResult = detectRegions(width, height, elaRes, sobelRes, config);
+    const thresholdResult = analyzeDocument(width, height, elaRes, sobelRes, config);
 
     return {
       diffImageData: elaRes.imageData,
@@ -937,7 +944,7 @@
   }
 
   window.DocForensics = {
-    maxDimension: MAX_DIMENSION,
+    maxDimension: MAX_PROCESS_DIMENSION,
     analyze
   };
 })();
